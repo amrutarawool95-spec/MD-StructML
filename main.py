@@ -1,113 +1,455 @@
-from __future__ import annotations
-import os, tempfile
+import os
+import tempfile
 from pathlib import Path
-from typing import Any
+
 import mdtraj as md
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    UploadFile,
+    HTTPException
+)
+
 from fastapi.middleware.cors import CORSMiddleware
-from sklearn.cluster import KMeans
+
 from sklearn.decomposition import PCA
+from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
 
-app = FastAPI(title="MD-StructML Analysis API", version="1.0.0")
-allowed = os.getenv("CORS_ORIGINS", "*").split(",")
-app.add_middleware(CORSMiddleware, allow_origins=allowed, allow_credentials=False,
-                   allow_methods=["*"], allow_headers=["*"])
+
+app = FastAPI(
+    title="MD-StructML Analysis API",
+    version="2.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.getenv(
+        "CORS_ORIGINS", "*"
+    ).split(","),
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
 
 @app.get("/")
 def health():
-    return {"service": "MD-StructML", "status": "ready", "docs": "/docs"}
+    return {
+        "service": "MD-StructML",
+        "status": "ready"
+    }
 
-def safe_float(value: Any) -> float:
-    return float(value) if np.isfinite(value) else 0.0
 
-def analyze(topology_path: str, trajectory_path: str, stride: int) -> dict:
-    traj = md.load(trajectory_path, top=topology_path, stride=stride)
-    if traj.n_frames < 3:
-        raise ValueError("At least three trajectory frames are required.")
-    protein = traj.topology.select("protein and name CA")
-    if len(protein) < 3:
-        raise ValueError("Could not identify at least three protein alpha-carbon atoms.")
-    # Align to the first analyzed frame before calculating positional metrics.
-    traj.superpose(traj, 0, atom_indices=protein, ref_atom_indices=protein)
-    time_ns = traj.time.astype(float) / 1000.0 if traj.time is not None else np.arange(traj.n_frames, dtype=float)
-    rmsd = md.rmsd(traj, traj, 0, atom_indices=protein)
-    rmsf_values = md.rmsf(traj, traj, 0, atom_indices=protein)
-    rg = md.compute_rg(traj)
-    sasa = md.shrake_rupley(traj, mode="atom")
-    sasa_per_frame = sasa.sum(axis=1)
-    # Hydrogen bonds use MDTraj's geometric donor/acceptor definition.
-    hbonds = md.wernet_nilsson(traj)
-    hbond_counts = np.array([len(x) for x in hbonds], dtype=float)
+def analyze_trajectory(
+    topology_path,
+    trajectory_path,
+    stride=1
+):
 
-    # PCA over aligned CA Cartesian coordinates; this is exploratory essential dynamics.
-    xyz = traj.xyz[:, protein, :].reshape(traj.n_frames, -1)
-    pca = PCA(n_components=2)
-    coords = pca.fit_transform(xyz)
-    n_clusters = min(3, max(2, traj.n_frames // 10))
-    n_clusters = min(n_clusters, traj.n_frames - 1)
-    labels = KMeans(n_clusters=n_clusters, random_state=42, n_init=10).fit_predict(coords)
-    sil = None
-    if len(set(labels)) > 1 and len(set(labels)) < len(labels):
-        try: sil = safe_float(silhouette_score(coords, labels))
-        except Exception: sil = None
+    # Load molecular trajectory
+    traj = md.load(
+        trajectory_path,
+        top=topology_path,
+        stride=stride
+    )
 
-    # Map CA RMSF back to residue indices in the selected CA atom list.
-    residues = [traj.topology.atom(int(i)).residue for i in protein]
-    rmsf = [{"residue": int(r.index + 1), "rmsf_A": safe_float(v * 10.0)}
-            for r, v in zip(residues, rmsf_values)]
-    metrics = [{"time_ns": safe_float(t), "rmsd_A": safe_float(d * 10.0),
-                "rg_nm": safe_float(g), "sasa_nm2": safe_float(s),
-                "hbonds": safe_float(h)}
-               for t, d, g, s, h in zip(time_ns, rmsd, rg, sasa_per_frame, hbond_counts)]
-    mean_rmsd = safe_float(np.mean(rmsd) * 10.0)
-    mean_rg = safe_float(np.mean(rg))
-    mean_sasa = safe_float(np.mean(sasa_per_frame))
-    mean_hb = safe_float(np.mean(hbond_counts))
-    notes = [
-        "RMSD is measured after C-alpha alignment to the first analyzed frame. A low or plateauing RMSD alone does not prove equilibration or biological stability.",
-        "RMSF reports positional fluctuation of selected C-alpha atoms after alignment; interpret peaks using sequence, secondary structure and domain context.",
-        "PCA and K-means are exploratory summaries of sampled coordinates. Cluster labels are not biological state annotations; test robustness across replicas and parameter choices."
+    if traj.n_frames < 4:
+        raise ValueError(
+            "At least four trajectory frames are required."
+        )
+
+    # Select alpha-carbon atoms from protein
+    ca_atoms = traj.topology.select(
+        "protein and name CA"
+    )
+
+    if len(ca_atoms) < 3:
+        raise ValueError(
+            "Insufficient protein CA atoms."
+        )
+
+    # Align all frames using the first frame
+    traj.superpose(
+        traj,
+        0,
+        atom_indices=ca_atoms,
+        ref_atom_indices=ca_atoms
+    )
+
+    # Time conversion: ps to ns
+    times = np.asarray(traj.time, dtype=float) / 1000.0
+
+    # --------------------------------
+    # 1. RMSD
+    # --------------------------------
+
+    rmsd = md.rmsd(
+        traj,
+        traj,
+        0,
+        atom_indices=ca_atoms
+    ) * 10.0
+
+    # --------------------------------
+    # 2. RMSF
+    # --------------------------------
+
+    rmsf_values = md.rmsf(
+        traj,
+        traj,
+        0,
+        atom_indices=ca_atoms
+    ) * 10.0
+
+    selected_residues = [
+        traj.topology.atom(int(i)).residue
+        for i in ca_atoms
     ]
-    return {"source": "Computed from uploaded trajectory", "n_frames": int(traj.n_frames),
-            "metrics": metrics, "rmsf": rmsf,
-            "pca": [{"pc1": safe_float(x), "pc2": safe_float(y), "cluster": int(c)}
-                    for (x, y), c in zip(coords, labels)],
-            "summary": {"mean_rmsd_A": mean_rmsd, "mean_rg_nm": mean_rg,
-                        "mean_sasa_nm2": mean_sasa, "mean_hbonds": mean_hb,
-                        "silhouette": sil},
-            "interpretation": notes,
-            "metadata": {"stride": stride, "pca_explained_variance_ratio": pca.explained_variance_ratio_.tolist(),
-                         "atom_selection": "protein and name CA", "units": {"distance": "angstrom", "sasa": "nm^2"}}}
+
+    rmsf_results = []
+
+    for residue, value in zip(
+        selected_residues,
+        rmsf_values
+    ):
+
+        rmsf_results.append({
+            "residue": int(residue.index + 1),
+            "rmsf_A": float(value)
+        })
+
+    # --------------------------------
+    # 3. Radius of gyration
+    # --------------------------------
+
+    rg = md.compute_rg(traj)
+
+    # MDTraj returns nm.
+    # Keep nm consistently.
+
+    # --------------------------------
+    # 4. Solvent accessible surface area
+    # --------------------------------
+
+    sasa = md.shrake_rupley(
+        traj,
+        mode="atom"
+    )
+
+    sasa_total = np.sum(
+        sasa,
+        axis=1
+    )
+
+    # MDTraj returns nm^2.
+
+    # --------------------------------
+    # 5. Hydrogen bonds
+    # --------------------------------
+
+    hydrogen_bonds = md.wernet_nilsson(
+        traj
+    )
+
+    hbond_counts = np.array([
+        len(frame_bonds)
+        for frame_bonds in hydrogen_bonds
+    ])
+
+    # --------------------------------
+    # 6. PCA
+    # --------------------------------
+
+    coordinates = traj.xyz[
+        :, ca_atoms, :
+    ].reshape(traj.n_frames, -1)
+
+    pca_model = PCA(
+        n_components=2
+    )
+
+    pca_coordinates = pca_model.fit_transform(
+        coordinates
+    )
+
+    # --------------------------------
+    # 7. K-means clustering
+    # --------------------------------
+
+    n_clusters = min(
+        3,
+        traj.n_frames // 2
+    )
+
+    if n_clusters < 2:
+        raise ValueError(
+            "Insufficient frames for clustering."
+        )
+
+    clustering = KMeans(
+        n_clusters=n_clusters,
+        random_state=42,
+        n_init=20
+    )
+
+    cluster_labels = clustering.fit_predict(
+        pca_coordinates
+    )
+
+    # --------------------------------
+    # 8. Silhouette score
+    # --------------------------------
+
+    silhouette = None
+
+    if (
+        len(np.unique(cluster_labels)) > 1
+        and len(np.unique(cluster_labels))
+        < len(cluster_labels)
+    ):
+
+        silhouette = float(
+            silhouette_score(
+                pca_coordinates,
+                cluster_labels
+            )
+        )
+
+    # --------------------------------
+    # 9. Frame-level results
+    # --------------------------------
+
+    metrics = []
+
+    for i in range(traj.n_frames):
+
+        metrics.append({
+            "time_ns": float(times[i]),
+            "rmsd_A": float(rmsd[i]),
+            "rg_nm": float(rg[i]),
+            "sasa_nm2": float(sasa_total[i]),
+            "hbonds": int(hbond_counts[i])
+        })
+
+    # --------------------------------
+    # 10. PCA coordinates and clusters
+    # --------------------------------
+
+    pca_results = []
+
+    for i in range(traj.n_frames):
+
+        pca_results.append({
+
+            "pc1": float(
+                pca_coordinates[i, 0]
+            ),
+
+            "pc2": float(
+                pca_coordinates[i, 1]
+            ),
+
+            "cluster": int(
+                cluster_labels[i]
+            )
+
+        })
+
+    # --------------------------------
+    # 11. Summary statistics
+    # --------------------------------
+
+    summary = {
+
+        "mean_rmsd_A": float(
+            np.mean(rmsd)
+        ),
+
+        "mean_rg_nm": float(
+            np.mean(rg)
+        ),
+
+        "mean_sasa_nm2": float(
+            np.mean(sasa_total)
+        ),
+
+        "mean_hbonds": float(
+            np.mean(hbond_counts)
+        ),
+
+        "silhouette": silhouette
+
+    }
+
+    # --------------------------------
+    # 12. Scientific interpretation notes
+    # --------------------------------
+
+    interpretation = [
+
+        "RMSD measures global structural deviation after alignment to the first analyzed frame.",
+
+        "RMSF measures positional fluctuations of selected CA atoms after structural alignment.",
+
+        "Radius of gyration describes overall protein compactness.",
+
+        "SASA measures solvent-accessible molecular surface area.",
+
+        "Hydrogen-bond counts are based on MDTraj geometric detection.",
+
+        "PCA describes dominant directions of positional variation.",
+
+        "K-means identifies exploratory conformational groups in the first two PCA dimensions.",
+
+        "Silhouette score measures separation in the PCA representation and does not establish biological significance."
+
+    ]
+
+    return {
+
+        "source": "Computed from uploaded molecular trajectory",
+
+        "n_frames": int(traj.n_frames),
+
+        "metrics": metrics,
+
+        "rmsf": rmsf_results,
+
+        "pca": pca_results,
+
+        "summary": summary,
+
+        "interpretation": interpretation,
+
+        "metadata": {
+
+            "stride": int(stride),
+
+            "atom_selection": "protein and name CA",
+
+            "alignment_reference": "first analyzed frame",
+
+            "pca_explained_variance_ratio": (
+                pca_model.explained_variance_ratio_.tolist()
+            ),
+
+            "n_clusters": int(n_clusters),
+
+            "cluster_method": "KMeans",
+
+            "units": {
+                "distance": "angstrom",
+                "radius_of_gyration": "nm",
+                "sasa": "nm^2"
+            }
+
+        }
+
+    }
+
 
 @app.post("/analyze")
-async def analyze_endpoint(topology: UploadFile = File(...), trajectory: UploadFile = File(...),
-                           stride: int = Form(10)):
+async def analyze_endpoint(
+
+    topology: UploadFile = File(...),
+
+    trajectory: UploadFile = File(...),
+
+    stride: int = Form(1)
+
+):
+
     if stride < 1 or stride > 1000:
-        raise HTTPException(status_code=400, detail="stride must be between 1 and 1000")
-    top_suffix = Path(topology.filename or "topology.pdb").suffix.lower()
-    traj_suffix = Path(trajectory.filename or "trajectory.xtc").suffix.lower()
-    if top_suffix not in {".pdb", ".gro"}:
-        raise HTTPException(status_code=400, detail="Topology must be PDB or GRO.")
-    if traj_suffix not in {".xtc", ".trr", ".dcd"}:
-        raise HTTPException(status_code=400, detail="Trajectory must be XTC, TRR or DCD.")
-    # Basic upload cap to reduce accidental memory exhaustion. Production deployments
-    # should use object storage, job queues, authentication and per-user quotas.
-    max_bytes = int(os.getenv("MAX_UPLOAD_MB", "500")) * 1024 * 1024
+
+        raise HTTPException(
+            status_code=400,
+            detail="Stride must be between 1 and 1000."
+        )
+
+    top_suffix = Path(
+        topology.filename or ""
+    ).suffix.lower()
+
+    traj_suffix = Path(
+        trajectory.filename or ""
+    ).suffix.lower()
+
+    if top_suffix not in [".pdb", ".gro"]:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Use PDB or GRO topology."
+        )
+
+    if traj_suffix not in [".xtc", ".trr", ".dcd"]:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Use XTC, TRR or DCD trajectory."
+        )
+
+    max_bytes = int(
+        os.getenv("MAX_UPLOAD_MB", "500")
+    ) * 1024 * 1024
+
     with tempfile.TemporaryDirectory() as tmp:
-        top_path, traj_path = Path(tmp) / f"top{top_suffix}", Path(tmp) / f"traj{traj_suffix}"
-        for upload, dest in [(topology, top_path), (trajectory, traj_path)]:
+
+        top_path = Path(tmp) / (
+            "topology" + top_suffix
+        )
+
+        traj_path = Path(tmp) / (
+            "trajectory" + traj_suffix
+        )
+
+        for upload, destination in [
+
+            (topology, top_path),
+
+            (trajectory, traj_path)
+
+        ]:
+
             size = 0
-            with dest.open("wb") as out:
-                while chunk := await upload.read(1024 * 1024):
+
+            with destination.open("wb") as output:
+
+                while True:
+
+                    chunk = await upload.read(
+                        1024 * 1024
+                    )
+
+                    if not chunk:
+                        break
+
                     size += len(chunk)
+
                     if size > max_bytes:
-                        raise HTTPException(status_code=413, detail="File exceeds configured upload limit.")
-                    out.write(chunk)
+
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Upload exceeds file size limit."
+                        )
+
+                    output.write(chunk)
+
         try:
-            return analyze(str(top_path), str(traj_path), stride)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Trajectory analysis failed: {exc}") from exc
+
+            return analyze_trajectory(
+                str(top_path),
+                str(traj_path),
+                stride
+            )
+
+        except Exception as error:
+
+            raise HTTPException(
+                status_code=422,
+                detail=str(error)
+            )
+          
