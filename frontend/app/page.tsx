@@ -1,10 +1,19 @@
 "use client";
 
-import { useState } from "react";
 import {
-  LineChart, Line, XAxis, YAxis, Tooltip,
-  CartesianGrid, ResponsiveContainer,
-  AreaChart, Area
+  LineChart,
+  Line,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+  ResponsiveContainer,
+  AreaChart,
+  Area,
+  ScatterChart,
+  Scatter,
+  ZAxis,
+  Legend
 } from "recharts";
 
 import {
@@ -290,23 +299,104 @@ export default function Home() {
         </section>
       )}
 
-      {tab === "conformations" && (
-        <section className="chart-card">
-          <h2>PCA conformational landscape</h2>
-          <ResponsiveContainer width="100%" height={350}>
-            <LineChart data={data.pca}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="pc1" name="PC1" type="number" />
-              <YAxis dataKey="pc2" name="PC2" type="number" />
-              <Tooltip />
-              <Line
-                dataKey="pc2"
-                stroke="#65c9b5"
-                dot={{ r: 3 }}
-                name="PC2"
-              />
-            </LineChart>
-          </ResponsiveContainer>
+{tab === "conformations" && (
+  <section className="chart-card">
+    <h2>Conformational Landscape</h2>
+
+    <p>
+      Principal Component Analysis of protein
+      conformational dynamics.
+    </p>
+
+    <div className="chart">
+      <ResponsiveContainer width="100%" height={380}>
+        <ScatterChart
+          margin={{
+            top: 20,
+            right: 25,
+            bottom: 25,
+            left: 15
+          }}
+        >
+          <CartesianGrid strokeDasharray="3 3" />
+
+          <XAxis
+            type="number"
+            dataKey="pc1"
+            name="PC1"
+            label={{
+              value: "Principal Component 1",
+              position: "insideBottom",
+              offset: -15
+            }}
+          />
+
+          <YAxis
+            type="number"
+            dataKey="pc2"
+            name="PC2"
+            label={{
+              value: "Principal Component 2",
+              angle: -90,
+              position: "insideLeft"
+            }}
+          />
+
+          <ZAxis range={[55, 55]} />
+
+          <Tooltip
+            cursor={{ strokeDasharray: "3 3" }}
+            formatter={(value: number) =>
+              Number(value).toFixed(4)
+            }
+          />
+
+          <Legend />
+
+          <Scatter
+            name="Cluster 0"
+            data={data.pca.filter(p => p.cluster === 0)}
+            fill="#65c9b5"
+          />
+
+          <Scatter
+            name="Cluster 1"
+            data={data.pca.filter(p => p.cluster === 1)}
+            fill="#d9ad69"
+          />
+
+          <Scatter
+            name="Cluster 2"
+            data={data.pca.filter(p => p.cluster === 2)}
+            fill="#a78bfa"
+          />
+
+        </ScatterChart>
+      </ResponsiveContainer>
+    </div>
+
+    <div className="cluster-note">
+      <h3>Conformational clustering</h3>
+
+      <p>
+        Silhouette score:{" "}
+        {data.summary.silhouette === null
+          ? "Not available"
+          : data.summary.silhouette.toFixed(3)}
+      </p>
+
+      <p>
+        Each point represents one analyzed trajectory frame.
+        Colors indicate exploratory K-means cluster assignments.
+      </p>
+
+      <p>
+        Cluster separation does not independently establish
+        biologically distinct conformational states.
+      </p>
+    </div>
+  </section>
+)}
           <p>
             Silhouette score: {
               data.summary.silhouette == null
